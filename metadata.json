@@ -1,0 +1,6 @@
+{
+  "name": "USFANS Sheet Studio",
+  "description": "Multi-tab USFANS product spreadsheet with separate link, price, and rating columns, clothing and furniture tabs, best sellers ranking, live Google Search trending highlights, Deep Research, and Google Sheets sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
