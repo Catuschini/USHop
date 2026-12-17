@@ -21,6 +21,13 @@
       href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..600&family=IBM+Plex+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
       rel="stylesheet"
     />
+    <script data-gh-pages-raw-redirect>
+      if (window.location.hostname.endsWith('.github.io')) {
+        var cleanPath = window.location.pathname.replace(/\/index\.html$/i, '/');
+        var basePath = cleanPath.endsWith('/') ? cleanPath : cleanPath + '/';
+        window.location.replace(basePath + 'docs/' + window.location.search + window.location.hash);
+      }
+    </script>
   </head>
   <body class="bg-[#F8F9FB] text-slate-900 antialiased selection:bg-teal-100 selection:text-teal-900">
     <div id="root"></div>
