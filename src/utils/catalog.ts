@@ -434,6 +434,7 @@ export function validateProductDraft(draft: {
     draft.imageUrl &&
     draft.imageUrl.trim() &&
     !draft.imageUrl.trim().startsWith('/api/img-proxy?') &&
+    !draft.imageUrl.trim().startsWith('./') &&
     !isValidHttpUrl(draft.imageUrl)
   ) {
     errors.imageUrl = 'Enter a valid http(s) product image URL or leave blank.';

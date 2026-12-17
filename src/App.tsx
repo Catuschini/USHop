@@ -107,16 +107,19 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     const catalogUrl = `${import.meta.env.BASE_URL}usfans-catalog.json`;
+    const isStaticGithubPages = window.location.hostname.endsWith('.github.io');
     Promise.all([
       fetch(catalogUrl)
         .then((res) => (res.ok ? res.json() : null))
         .catch(() => null),
-      fetch('/api/suggestions')
-        .then((res) => {
-          const ct = res.headers.get('content-type') || '';
-          return res.ok && ct.includes('application/json') ? res.json() : null;
-        })
-        .catch(() => null),
+      isStaticGithubPages
+        ? Promise.resolve(null)
+        : fetch('/api/suggestions')
+            .then((res) => {
+              const ct = res.headers.get('content-type') || '';
+              return res.ok && ct.includes('application/json') ? res.json() : null;
+            })
+            .catch(() => null),
     ])
       .then(([catalogRows, suggestionsData]) => {
         if (cancelled) return;

@@ -46,6 +46,10 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir)) {
             fs.rmSync(docsDir, {recursive: true, force: true});
             fs.cpSync(distDir, docsDir, {recursive: true, force: true});
+            const chatUploads = path.join(docsDir, 'assets', 'aistudio');
+            if (fs.existsSync(chatUploads)) {
+              fs.rmSync(chatUploads, {recursive: true, force: true});
+            }
           }
         },
       },

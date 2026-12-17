@@ -35,6 +35,7 @@ export const ProductThumbnail: React.FC<ProductThumbnailProps> = ({
     effectiveSrc &&
       (effectiveSrc.startsWith('http') ||
         effectiveSrc.startsWith('/') ||
+        effectiveSrc.startsWith('./') ||
         effectiveSrc.startsWith('data:image/')) &&
       !failed
   );
