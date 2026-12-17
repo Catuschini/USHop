@@ -10,7 +10,7 @@ import type {
   SortField,
   SourcePlatform,
   TrendStatus,
-} from '../types/catalog';
+} from '../types/catalog.ts';
 
 export const CATEGORY_TABS: CategoryMeta[] = [
   {

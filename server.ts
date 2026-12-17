@@ -1,9 +1,9 @@
 import 'dotenv/config';
 import express from 'express';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
 import {
   CATEGORY_TABS,
@@ -18,58 +18,78 @@ import {
   parseMarketplaceLink,
   preValidateSuggestionInput,
   searchCatalogProducts,
-} from './src/utils/catalog';
+} from './src/utils/catalog.ts';
 import type {
   CategoryTabId,
   CompactCatalogRow,
   ParsedMarketplaceLink,
   ProductItem,
   SuggestionReviewResult,
-} from './src/types/catalog';
+} from './src/types/catalog.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const SUGGESTIONS_DATA_DIR = path.resolve(__dirname, 'data');
 const SUGGESTIONS_FILE_PATH = path.resolve(SUGGESTIONS_DATA_DIR, 'community-suggestions.json');
+const FALLBACK_SUGGESTIONS_FILE_PATH = path.join(os.tmpdir(), 'usfans-community-suggestions.json');
 
 let cachedBaseProducts: ProductItem[] | null = null;
 function loadBaseCatalogProducts(): ProductItem[] {
   if (cachedBaseProducts) return cachedBaseProducts;
-  try {
-    const filePath = path.resolve(__dirname, 'public/usfans-catalog.json');
-    if (fs.existsSync(filePath)) {
-      const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as CompactCatalogRow[];
-      cachedBaseProducts = hydrateCompactCatalog(raw);
-      return cachedBaseProducts;
+  const candidatePaths = [
+    path.resolve(__dirname, 'public/usfans-catalog.json'),
+    path.resolve(__dirname, 'dist/usfans-catalog.json'),
+  ];
+  for (const filePath of candidatePaths) {
+    try {
+      if (fs.existsSync(filePath)) {
+        const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as CompactCatalogRow[];
+        cachedBaseProducts = hydrateCompactCatalog(raw);
+        return cachedBaseProducts;
+      }
+    } catch (err) {
+      console.warn(`Could not preload server catalog index from ${filePath}:`, err);
     }
-  } catch (err) {
-    console.warn('Could not preload server catalog index:', err);
   }
   return [];
 }
 
+let memorySuggestionsCache: ProductItem[] | null = null;
+
 function loadCommunitySuggestions(): ProductItem[] {
-  try {
-    if (!fs.existsSync(SUGGESTIONS_FILE_PATH)) return [];
-    const raw = JSON.parse(fs.readFileSync(SUGGESTIONS_FILE_PATH, 'utf8'));
-    return Array.isArray(raw) ? (raw as ProductItem[]) : [];
-  } catch (err) {
-    console.warn('Could not load community suggestions:', err);
-    return [];
+  for (const filePath of [SUGGESTIONS_FILE_PATH, FALLBACK_SUGGESTIONS_FILE_PATH]) {
+    try {
+      if (fs.existsSync(filePath)) {
+        const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        if (Array.isArray(raw)) {
+          memorySuggestionsCache = raw as ProductItem[];
+          return memorySuggestionsCache;
+        }
+      }
+    } catch (err) {
+      console.warn(`Could not load community suggestions from ${filePath}:`, err);
+    }
   }
+  return memorySuggestionsCache ?? [];
 }
 
 function saveCommunitySuggestion(item: ProductItem): ProductItem[] {
   const existing = loadCommunitySuggestions();
   const updated = [item, ...existing.filter((p) => p.id !== item.id)];
+  memorySuggestionsCache = updated;
   try {
     if (!fs.existsSync(SUGGESTIONS_DATA_DIR)) {
       fs.mkdirSync(SUGGESTIONS_DATA_DIR, { recursive: true });
     }
     fs.writeFileSync(SUGGESTIONS_FILE_PATH, JSON.stringify(updated, null, 2), 'utf8');
   } catch (err) {
-    console.error('Could not save community suggestion:', err);
+    console.warn('Could not write to data/ directory, falling back to tmpdir:', err);
+    try {
+      fs.writeFileSync(FALLBACK_SUGGESTIONS_FILE_PATH, JSON.stringify(updated, null, 2), 'utf8');
+    } catch (tmpErr) {
+      console.error('Could not persist community suggestion to tmpdir:', tmpErr);
+    }
   }
   return updated;
 }
@@ -752,18 +772,25 @@ Return ONLY a JSON object inside \`\`\`json ... \`\`\` with:
     }
   });
 
-  const isProd = process.env.NODE_ENV === 'production';
+  const distPath = path.resolve(__dirname, 'dist');
+  const isProd =
+    process.env.NODE_ENV === 'production' ||
+    (process.env.NODE_ENV !== 'development' && fs.existsSync(path.join(distPath, 'index.html')));
+
   if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+    app.use((req, res, next) => {
+      if (req.method === 'GET' && !req.path.startsWith('/api/')) {
+        return res.sendFile(path.join(distPath, 'index.html'));
+      }
+      next();
     });
   }
 
