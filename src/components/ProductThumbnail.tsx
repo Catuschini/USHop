@@ -15,10 +15,14 @@ export const ProductThumbnail: React.FC<ProductThumbnailProps> = ({
   onClick,
 }) => {
   const [failed, setFailed] = useState(false);
+  const [fallbackSrc, setFallbackSrc] = useState<string | null>(null);
 
   useEffect(() => {
     setFailed(false);
+    setFallbackSrc(null);
   }, [src]);
+
+  const effectiveSrc = fallbackSrc ?? src;
 
   const dims =
     size === 'lg'
@@ -28,18 +32,36 @@ export const ProductThumbnail: React.FC<ProductThumbnailProps> = ({
         : 'w-11 h-11';
 
   const hasValidImg = Boolean(
-    src &&
-      (src.startsWith('http') || src.startsWith('/') || src.startsWith('data:image/')) &&
+    effectiveSrc &&
+      (effectiveSrc.startsWith('http') ||
+        effectiveSrc.startsWith('/') ||
+        effectiveSrc.startsWith('data:image/')) &&
       !failed
   );
 
+  const handleImageError = () => {
+    if (!fallbackSrc && src && src.startsWith('/api/img-proxy?')) {
+      try {
+        const params = new URLSearchParams(src.split('?')[1] || '');
+        const upstream = params.get('url');
+        if (upstream && upstream.startsWith('http')) {
+          setFallbackSrc(upstream);
+          return;
+        }
+      } catch {
+        // Fall through to placeholder
+      }
+    }
+    setFailed(true);
+  };
+
   const inner = hasValidImg ? (
     <img
-      src={src}
+      src={effectiveSrc}
       alt={alt}
       loading="lazy"
       referrerPolicy="no-referrer"
-      onError={() => setFailed(true)}
+      onError={handleImageError}
       className="w-full h-full object-contain p-0.5 bg-white"
     />
   ) : (

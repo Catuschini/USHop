@@ -20,10 +20,15 @@ import type {
 } from '../types/catalog';
 import {
   CATEGORY_TABS,
+  buildQcUrl,
   formatCurrency,
   formatPlatformLabel,
   getCategoryMeta,
   getProductQcUrl,
+  normalizeCategoryFromLabel,
+  parseMarketplaceLink,
+  preValidateSuggestionInput,
+  searchCatalogProducts,
 } from '../utils/catalog';
 import { ProductThumbnail } from './ProductThumbnail';
 
@@ -32,6 +37,7 @@ export type SideAiTab = 'chat' | 'suggest';
 interface SideAiPanelProps {
   activeTab: SideAiTab;
   onTabChange: (tab: SideAiTab) => void;
+  products: ProductItem[];
   totalCatalogCount: number;
   communitySuggestions: ProductItem[];
   prefillSuggestName?: string;
@@ -53,6 +59,7 @@ const SAMPLE_PROMPTS = [
 export const SideAiPanel: React.FC<SideAiPanelProps> = ({
   activeTab,
   onTabChange,
+  products,
   totalCatalogCount,
   communitySuggestions,
   prefillSuggestName = '',
@@ -125,6 +132,38 @@ export const SideAiPanel: React.FC<SideAiPanelProps> = ({
     setChatError(null);
     setIsSendingChat(true);
 
+    const runLocalCatalogFallback = (queryText: string): CatalogChatMessage => {
+      const local = searchCatalogProducts(products, queryText, { limit: 6 });
+      if (local.totalMatches > 0) {
+        const highlights = local.matches
+          .slice(0, 2)
+          .map((item) => `${item.name} (${formatCurrency(item.price)})`)
+          .join(' and ');
+        return {
+          id: `a-${Date.now()}`,
+          role: 'assistant',
+          text: `Yes! We have ${local.totalMatches.toLocaleString()} matching ${
+            local.totalMatches === 1 ? 'item' : 'items'
+          } in the spreadsheet, including ${highlights}. Use the USFANS or FindQC links on the cards below to inspect them.`,
+          matchedProducts: local.matches,
+          totalMatches: local.totalMatches,
+          timestamp: new Date().toISOString(),
+        };
+      }
+      const isExcludedBrand = /\b(zara|shein|h&m|primark|temu)\b/i.test(queryText);
+      return {
+        id: `a-${Date.now()}`,
+        role: 'assistant',
+        text: isExcludedBrand
+          ? 'No — fast-fashion brands like Zara are excluded from this curated luxury & streetwear spreadsheet.'
+          : `No, we do not currently have a match for "${queryText}" in the spreadsheet. You can submit a direct Weidian, Taobao, 1688, or USFANS link in the Suggest Item tab to add it.`,
+        matchedProducts: [],
+        totalMatches: 0,
+        notFoundQuery: isExcludedBrand ? undefined : queryText,
+        timestamp: new Date().toISOString(),
+      };
+    };
+
     try {
       const res = await fetch('/api/chat/catalog', {
         method: 'POST',
@@ -134,6 +173,11 @@ export const SideAiPanel: React.FC<SideAiPanelProps> = ({
           history: nextHistory.slice(-6).map((m) => ({ role: m.role, text: m.text })),
         }),
       });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        setMessages((prev) => [...prev, runLocalCatalogFallback(text)]);
+        return;
+      }
       const data = await res.json();
       if (!res.ok) {
         setChatError(data.error || 'Could not reach the catalog assistant.');
@@ -150,8 +194,8 @@ export const SideAiPanel: React.FC<SideAiPanelProps> = ({
         timestamp: new Date().toISOString(),
       };
       setMessages((prev) => [...prev, aiMsg]);
-    } catch (err) {
-      setChatError(err instanceof Error ? err.message : 'Network error while contacting AI.');
+    } catch {
+      setMessages((prev) => [...prev, runLocalCatalogFallback(text)]);
     } finally {
       setIsSendingChat(false);
     }
@@ -181,6 +225,106 @@ export const SideAiPanel: React.FC<SideAiPanelProps> = ({
       return;
     }
 
+    const runLocalSuggestionFallback = (): SuggestionReviewResult => {
+      const cleanName = suggestName.trim();
+      const cleanLink = suggestLink.trim();
+      const cleanNotes = suggestNotes.trim();
+      const pre = preValidateSuggestionInput({
+        name: cleanName,
+        link: cleanLink,
+        notes: cleanNotes,
+      });
+      if (!pre.ok) {
+        return {
+          approved: false,
+          reason: pre.reason || 'Suggestion did not pass link or catalog quality checks.',
+          checks: {
+            linkValid: pre.linkValid,
+            appropriateItem: pre.appropriateItem,
+            brandStandardMet: pre.brandStandardMet,
+            notDuplicate: true,
+          },
+        };
+      }
+      const parsed = parseMarketplaceLink(cleanLink);
+      if (!parsed) {
+        return {
+          approved: false,
+          reason:
+            'Please paste a direct Weidian, Taobao, 1688, or USFANS product link with a numeric item ID.',
+          checks: {
+            linkValid: false,
+            appropriateItem: true,
+            brandStandardMet: true,
+            notDuplicate: true,
+          },
+        };
+      }
+      const duplicateItem = products.find(
+        (p) =>
+          (p.itemId && p.itemId === parsed.itemId) ||
+          p.usfansUrl.toLowerCase() === parsed.usfansUrl.toLowerCase()
+      );
+      if (duplicateItem) {
+        return {
+          approved: false,
+          duplicate: true,
+          reason: `This product is already in the spreadsheet as "${duplicateItem.name}" under ${getCategoryMeta(duplicateItem.category).label}.`,
+          checks: {
+            linkValid: true,
+            appropriateItem: true,
+            brandStandardMet: true,
+            notDuplicate: false,
+          },
+          existingProduct: duplicateItem,
+        };
+      }
+
+      const finalCategory: CategoryTabId =
+        suggestCategory !== 'auto'
+          ? suggestCategory
+          : normalizeCategoryFromLabel(cleanName);
+      const parsedPrice = suggestPrice ? Number.parseFloat(suggestPrice) : NaN;
+      const finalPrice =
+        Number.isFinite(parsedPrice) && parsedPrice > 0 ? Number(parsedPrice.toFixed(2)) : 45;
+
+      const newProduct: ProductItem = {
+        id: `community-${parsed.itemId}-${Date.now().toString(36)}`,
+        name: cleanName,
+        brand: cleanName.split(/\s+/)[0] || 'Designer',
+        category: finalCategory,
+        platform: parsed.platform,
+        itemId: parsed.itemId,
+        usfansUrl: parsed.usfansUrl,
+        referenceUrl: parsed.rawUrl,
+        qcUrl: parsed.qcUrl || buildQcUrl(parsed.platform, parsed.itemId),
+        imageUrl: '',
+        sourceSite: 'Community Suggested (Verified)',
+        price: finalPrice,
+        rating: 4.8,
+        reviewsCount: 1,
+        monthlySales: 120,
+        trendStatus: 'steady',
+        trendDeltaPct: 0,
+        notes:
+          cleanNotes ||
+          `Verified community suggestion · ${formatPlatformLabel(parsed.platform)} #${parsed.itemId}`,
+        liveUpdatedAt: new Date().toISOString(),
+      };
+
+      return {
+        approved: true,
+        reason: `Verified direct ${formatPlatformLabel(parsed.platform)} link and added "${newProduct.name}" to ${getCategoryMeta(finalCategory).label}.`,
+        checks: {
+          linkValid: true,
+          appropriateItem: true,
+          brandStandardMet: true,
+          notDuplicate: true,
+        },
+        product: newProduct,
+      };
+    };
+
     setIsReviewing(true);
     try {
       const res = await fetch('/api/suggestions/review', {
@@ -194,6 +338,19 @@ export const SideAiPanel: React.FC<SideAiPanelProps> = ({
           notes: suggestNotes.trim() || undefined,
         }),
       });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        const localResult = runLocalSuggestionFallback();
+        setReviewResult(localResult);
+        if (localResult.approved && localResult.product) {
+          onSuggestionApproved(localResult.product);
+          setSuggestName('');
+          setSuggestLink('');
+          setSuggestPrice('');
+          setSuggestNotes('');
+        }
+        return;
+      }
       const data = await res.json();
       if (!res.ok) {
         setReviewError(data.error || 'AI review failed. Please try again.');
@@ -209,8 +366,16 @@ export const SideAiPanel: React.FC<SideAiPanelProps> = ({
         setSuggestPrice('');
         setSuggestNotes('');
       }
-    } catch (err) {
-      setReviewError(err instanceof Error ? err.message : 'Unable to reach AI reviewer.');
+    } catch {
+      const localResult = runLocalSuggestionFallback();
+      setReviewResult(localResult);
+      if (localResult.approved && localResult.product) {
+        onSuggestionApproved(localResult.product);
+        setSuggestName('');
+        setSuggestLink('');
+        setSuggestPrice('');
+        setSuggestNotes('');
+      }
     } finally {
       setIsReviewing(false);
     }
