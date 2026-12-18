@@ -4,7 +4,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI } from '@google/genai';
+import type { GoogleGenAI } from '@google/genai';
 import {
   CATEGORY_TABS,
   VERIFIED_YUPOO_SELLERS,
@@ -19,6 +19,7 @@ import {
   preValidateSuggestionInput,
   searchCatalogProducts,
 } from './src/utils/catalog.ts';
+import { cleanProductTitleAndBrand } from './src/utils/productTitle.ts';
 import type {
   CategoryTabId,
   CompactCatalogRow,
@@ -126,14 +127,15 @@ function isSafeExternalImageUrl(rawUrl: string): boolean {
   }
 }
 
-function getAiClient(): GoogleGenAI {
+async function getAiClient(): Promise<GoogleGenAI> {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     throw new Error(
       'GEMINI_API_KEY is not configured. Please check or select an API key in Settings > Secrets.'
     );
   }
-  return new GoogleGenAI({
+  const { GoogleGenAI: GoogleGenAICtor } = await import('@google/genai');
+  return new GoogleGenAICtor({
     apiKey,
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
@@ -339,10 +341,88 @@ async function startServer() {
     }
   });
 
+  // Safe Yupoo album photo extractor for the interactive FindQC Folder Vault
+  const qcPhotosCache = new Map<string, { photos: string[]; expiresAt: number }>();
+  app.get('/api/qc-photos', async (req, res) => {
+    try {
+      const yupooUrl = String(req.query.yupooUrl ?? '').trim();
+      if (!yupooUrl) return res.json({ photos: [] });
+
+      let parsed: URL;
+      try {
+        parsed = new URL(yupooUrl);
+      } catch {
+        return res.json({ photos: [] });
+      }
+
+      const host = parsed.hostname.toLowerCase();
+      if (
+        parsed.protocol !== 'https:' ||
+        !/^[a-z0-9-]+\.x\.yupoo\.com$/.test(host) ||
+        !/^\/albums\/\d+/.test(parsed.pathname)
+      ) {
+        return res.json({ photos: [] });
+      }
+
+      const cacheKey = `${host}${parsed.pathname}`;
+      const cached = qcPhotosCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        return res.json({ photos: cached.photos });
+      }
+
+      const upstream = await fetch(`https://${host}${parsed.pathname}?uid=1`, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+          Referer: 'https://x.yupoo.com/',
+        },
+        signal: AbortSignal.timeout(7000),
+      });
+
+      if (!upstream.ok) {
+        return res.json({ photos: [] });
+      }
+
+      const html = await upstream.text();
+      const rawMatches = [
+        ...html.matchAll(
+          /(?:data-origin-src|data-src)="((?:https?:)?\/\/photo\.yupoo\.com\/[^"'\s<>]+\.(?:jpg|jpeg|png|webp))"/gi
+        ),
+      ];
+
+      const uniqueUrls: string[] = [];
+      const seenKeys = new Set<string>();
+      for (const m of rawMatches) {
+        let img = m[1];
+        if (img.startsWith('//')) img = `https:${img}`;
+        if (!img.startsWith('https://photo.yupoo.com/')) continue;
+        // Skip tiny square avatars
+        if (img.includes('/square.') || img.includes('/small.')) continue;
+        // Deduplicate big.jpg vs medium.jpg of the exact same Yupoo photo ID
+        const photoKey = img.replace(/\/[^/]+$/, '').toLowerCase();
+        if (seenKeys.has(photoKey)) continue;
+        seenKeys.add(photoKey);
+        // Normalize to medium.jpg for fast, crisp gallery loading
+        const normalizedImg = img.replace(/\/big\.(jpg|jpeg|png|webp)$/i, '/medium.$1');
+        uniqueUrls.push(`/api/img-proxy?url=${encodeURIComponent(normalizedImg)}`);
+        if (uniqueUrls.length >= 12) break;
+      }
+
+      qcPhotosCache.set(cacheKey, {
+        photos: uniqueUrls,
+        expiresAt: Date.now() + 15 * 60 * 1000,
+      });
+
+      return res.json({ photos: uniqueUrls });
+    } catch {
+      return res.json({ photos: [] });
+    }
+  });
+
   // 1. Side AI Catalog Chatbot — checks whether products exist in the 5,175+ spreadsheet or not
   app.post('/api/chat/catalog', async (req, res) => {
     try {
-      const ai = getAiClient();
+      const ai = await getAiClient();
       const message = String(req.body?.message ?? '').trim();
       const history = Array.isArray(req.body?.history) ? req.body.history.slice(-6) : [];
 
@@ -494,7 +574,7 @@ User message: "${message}"`;
       }
 
       // Step 4: Gemini AI Review for appropriateness, link coherence, luxury/streetwear standard, brand decoding, and categorization
-      const ai = getAiClient();
+      const ai = await getAiClient();
       const validCats = CATEGORY_TABS.map((t) => `${t.id} (${t.label})`).join(', ');
 
       const reviewSystemInstruction = `You are the strict AI Moderator & Curator for a public USFANS luxury & streetwear clothing spreadsheet.
@@ -596,15 +676,15 @@ Valid categories: ${validCats}.`;
           ? rawImageUrl
           : resolved.imageUrl || '';
 
+      const cleanedTitle = cleanProductTitleAndBrand(
+        String(review.cleanProductName || name).trim(),
+        String(review.identifiedBrand || name.split(/\s+/)[0] || 'Designer').trim()
+      );
+
       const newProduct: ProductItem = {
         id: `community-${resolved.parsed.itemId}-${Date.now().toString(36)}`,
-        name: String(review.cleanProductName || name).trim(),
-        rawTitle:
-          review.cleanProductName &&
-          review.cleanProductName.trim().toLowerCase() !== name.toLowerCase()
-            ? name
-            : undefined,
-        brand: String(review.identifiedBrand || name.split(/\s+/)[0] || 'Designer').trim(),
+        name: cleanedTitle.name,
+        brand: cleanedTitle.brand,
         category: finalCategory,
         platform: resolved.parsed.platform,
         itemId: resolved.parsed.itemId,
@@ -652,7 +732,7 @@ Valid categories: ${validCats}.`;
   // 3. Multimodal AI Brand & Product Image Decoder (used when inspecting/decoding disguised row titles)
   app.post('/api/catalog/identify-brand', async (req, res) => {
     try {
-      const ai = getAiClient();
+      const ai = await getAiClient();
       const {
         rawTitle = '',
         imageUrl = '',
@@ -778,12 +858,22 @@ Return ONLY a JSON object inside \`\`\`json ... \`\`\` with:
     (process.env.NODE_ENV !== 'development' && fs.existsSync(path.join(distPath, 'index.html')));
 
   if (!isProd) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
+    const hmrEnabled = process.env.DISABLE_HMR !== 'true';
+    const viteReady = import('vite').then(({ createServer: createViteServer }) =>
+      createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: hmrEnabled,
+          watch: hmrEnabled ? { ignored: ['**/docs/**', '**/dist/**'] } : null,
+        },
+        appType: 'spa',
+      })
+    );
+    app.use((req, res, next) => {
+      viteReady
+        .then((vite) => vite.middlewares(req, res, next))
+        .catch(next);
     });
-    app.use(vite.middlewares);
   } else {
     app.use(express.static(distPath));
     app.use((req, res, next) => {
@@ -794,9 +884,22 @@ Return ONLY a JSON object inside \`\`\`json ... \`\`\` with:
     });
   }
 
-  const port = Number(process.env.PORT) || 3000;
-  app.listen(port, '0.0.0.0', () => {
-    console.log(`USFANS Sheet Studio server listening on http://0.0.0.0:${port}`);
+  const cliPortIdx = process.argv.findIndex((a) => a === '--port' || a === '-p');
+  const cliPortArg =
+    cliPortIdx !== -1 && process.argv[cliPortIdx + 1]
+      ? process.argv[cliPortIdx + 1]
+      : process.argv.find((a) => a.startsWith('--port='))?.split('=')[1];
+  const port = Number(cliPortArg) || Number(process.env.PORT) || 3000;
+
+  const cliHostIdx = process.argv.findIndex((a) => a === '--host');
+  const cliHostArg =
+    cliHostIdx !== -1 && process.argv[cliHostIdx + 1]
+      ? process.argv[cliHostIdx + 1]
+      : process.argv.find((a) => a.startsWith('--host='))?.split('=')[1];
+  const host = cliHostArg || '0.0.0.0';
+
+  app.listen(port, host, () => {
+    console.log(`USFANS Sheet Studio server listening on http://${host}:${port}`);
   });
 }
 
